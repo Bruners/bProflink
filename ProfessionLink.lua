@@ -1,14 +1,30 @@
-local ADDON_NAME = ...
+local ADDON_NAME, ns = ...
 
 local ADDON_PREFIX = "Profession Link: "
 local MAX_CHAT_LENGTH = 255
 local SPAM_TABLE_MAX_ENTRIES = 200
 local WHISPER_MISSING_PREFIX = "I don't have "
+local WHISPER_MISSING_ALL = "I don't have any linkable main professions"
 
 local DEFAULTS = {
 	customText = "no fee, tips are welcome",
 	whisperDelay = 3,
 	guildDelay = 3,
+	respondWhisper = true,
+	respondBNetWhisper = true,
+	respondGuild = true,
+	respondParty = true,
+	respondRaid = false,
+	replyInGuild = false,
+	replyInParty = false,
+	replyInRaid = false,
+	replyWhenMissing = true,
+	allowEveryone = true,
+	allowFriends = true,
+	allowGuildMembers = true,
+	allowGroupMembers = true,
+	respondAllProfessions = true,
+	respondAllInGroupChat = false,
 }
 
 -- Detect client flavor via TOC interface build number (Retail >= 10.0, Forever 1.60.x).
@@ -40,8 +56,8 @@ local ALL_PROFESSIONS = {
 	{ name = "Jewelcrafting", spellID = 25229, alias = "jc", retailOnly = true },
 	{ name = "Leatherworking", spellID = 2108, alias = "lw" },
 	{ name = "Tailoring", spellID = 3908, alias = "tail" },
-	{ name = "Cooking", spellID = 2550, alias = "cook" },
-	{ name = "First Aid", spellID = 3273, alias = "fa", excludeRetail = true },
+	{ name = "Cooking", spellID = 2550, alias = "cook", secondary = true },
+	{ name = "First Aid", spellID = 3273, alias = "fa", excludeRetail = true, secondary = true },
 }
 
 local PROFESSIONS = {}
@@ -88,6 +104,18 @@ local TRIGGER_TO_PROFESSION = {
 	["first aid"] = "First Aid",
 }
 
+local ALL_PROFESSIONS_TRIGGERS = {
+	prof = true,
+	profs = true,
+	proff = true,
+	proffs = true,
+	profession = true,
+	professions = true,
+	proffession = true,
+	proffessions = true,
+	all = true,
+}
+
 local spamTable = {}
 local spamCount = 0
 
@@ -122,7 +150,21 @@ local function GetDB()
 			ProfessionLinkDB[key] = defaultValue
 		end
 	end
+	if type(ProfessionLinkDB.disabledProfessions) ~= "table" then
+		ProfessionLinkDB.disabledProfessions = {}
+	end
 	return ProfessionLinkDB
+end
+
+--- Resets all SavedVariables settings back to their default values.
+-- @return table Reset ProfessionLinkDB table
+local function ResetDB()
+	local db = GetDB()
+	for key, defaultValue in pairs(DEFAULTS) do
+		db[key] = defaultValue
+	end
+	db.disabledProfessions = {}
+	return db
 end
 
 --- Resolves a localized spell name by its spell ID.
@@ -151,17 +193,41 @@ local function GetLocalizedProfessionName(profEntry)
 	return GetSpellNameByID(profEntry.spellID) or profEntry.name
 end
 
---- Resolves a user trigger or slash argument to a supported profession entry.
+--- Normalizes a user trigger or slash argument into cleaned text and its first word.
 -- @param rawInput string Trigger text without leading "!" or slash command argument
--- @return table|nil Entry from PROFESSIONS, or nil if unrecognized
-local function ResolveProfession(rawInput)
+-- @return string|nil cleaned Normalized text, or nil if empty/invalid
+-- @return string|nil firstWord First whitespace-delimited token, or nil
+local function NormalizeTriggerInput(rawInput)
 	if type(rawInput) ~= "string" then
-		return nil
+		return nil, nil
 	end
 
 	local cleaned = Trim(rawInput):lower():gsub("[?!.,:;]+$", "")
 	cleaned = Trim(cleaned)
 	if cleaned == "" then
+		return nil, nil
+	end
+
+	return cleaned, cleaned:match("^(%S+)")
+end
+
+--- Checks whether a trigger or slash argument requests the player's main professions.
+-- @param rawInput string Trigger text without leading "!" or slash command argument
+-- @return boolean True if the input matches an all-professions trigger
+local function IsAllProfessionsRequest(rawInput)
+	local cleaned, firstWord = NormalizeTriggerInput(rawInput)
+	if not cleaned then
+		return false
+	end
+	return ALL_PROFESSIONS_TRIGGERS[cleaned] == true or (firstWord ~= nil and ALL_PROFESSIONS_TRIGGERS[firstWord] == true)
+end
+
+--- Resolves a user trigger or slash argument to a supported profession entry.
+-- @param rawInput string Trigger text without leading "!" or slash command argument
+-- @return table|nil Entry from PROFESSIONS, or nil if unrecognized
+local function ResolveProfession(rawInput)
+	local cleaned, firstWord = NormalizeTriggerInput(rawInput)
+	if not cleaned then
 		return nil
 	end
 
@@ -170,7 +236,6 @@ local function ResolveProfession(rawInput)
 		return PROFESSION_BY_NAME[matchedName]
 	end
 
-	local firstWord = cleaned:match("^(%S+)")
 	if firstWord then
 		matchedName = TRIGGER_TO_PROFESSION[firstWord]
 		if matchedName then
@@ -287,6 +352,55 @@ local function GetProfessionTradeLink(profEntry)
 	end
 
 	return nil
+end
+
+--- Collects clickable trade skill hyperlinks for up to two learned main professions (excludes secondary).
+-- @param respectDisabled boolean|nil When true, skips professions disabled in settings
+-- @return table Ordered array of up to two primary profession trade skill hyperlinks
+local function GetPrimaryProfessionTradeLinks(respectDisabled)
+	local disabled = respectDisabled and GetDB().disabledProfessions or nil
+	local links = {}
+	for _, entry in ipairs(PROFESSIONS) do
+		if not entry.secondary and not (disabled and disabled[entry.name]) then
+			local link = GetProfessionTradeLink(entry)
+			if link then
+				table.insert(links, link)
+				if #links >= 2 then
+					break
+				end
+			end
+		end
+	end
+	return links
+end
+
+--- Packs profession hyperlinks into chat-safe messages within maxLength bytes.
+-- @param links table Array of profession hyperlinks
+-- @param maxLength number|nil Optional byte limit (defaults to MAX_CHAT_LENGTH)
+-- @return table Array of formatted message strings
+local function BuildLinkMessages(links, maxLength)
+	local limit = maxLength or MAX_CHAT_LENGTH
+	local messages = {}
+	local current = nil
+
+	for _, link in ipairs(links) do
+		if type(link) == "string" and link ~= "" then
+			if not current then
+				current = link
+			elseif (#current + 1 + #link) <= limit then
+				current = current .. " " .. link
+			else
+				table.insert(messages, current)
+				current = link
+			end
+		end
+	end
+
+	if current then
+		table.insert(messages, current)
+	end
+
+	return messages
 end
 
 --- Checks whether chat messaging is currently restricted by an encounter lockdown.
@@ -413,6 +527,207 @@ local function SendBNetWhisperByID(bnetIDAccount, message)
 	return false
 end
 
+--- Strips the "-Realm" suffix from a player name when present.
+-- @param name string Character name with optional realm
+-- @return string Short character name
+local function StripRealm(name)
+	return name:match("^([^%-]+)") or name
+end
+
+--- Resolves a character GUID from a Battle.net account ID when online in WoW.
+-- @param bnetIDAccount number|nil Battle.net account ID
+-- @return string|nil Character GUID, or nil if unavailable
+local function ResolveBNetCharacterGUID(bnetIDAccount)
+	if type(bnetIDAccount) ~= "number" or not (C_BattleNet and C_BattleNet.GetAccountInfoByID) then
+		return nil
+	end
+	local info = C_BattleNet.GetAccountInfoByID(bnetIDAccount)
+	if info and info.gameAccountInfo and type(info.gameAccountInfo.playerGuid) == "string" and info.gameAccountInfo.playerGuid ~= "" then
+		return info.gameAccountInfo.playerGuid
+	end
+	return nil
+end
+
+--- Checks whether the sender is on the player's character or Battle.net friends list.
+-- @param chatType string Chat event channel type
+-- @param author string|nil Sender name
+-- @param senderGUID string|nil Sender character GUID
+-- @return boolean True if the sender is a friend
+local function IsSenderFriend(chatType, author, senderGUID)
+	if chatType == "BN_WHISPER" then
+		return true
+	end
+	if type(senderGUID) == "string" and senderGUID ~= "" then
+		if C_FriendList and C_FriendList.IsFriend and C_FriendList.IsFriend(senderGUID) then
+			return true
+		end
+		if C_BattleNet and C_BattleNet.GetAccountInfoByGUID then
+			local bnetInfo = C_BattleNet.GetAccountInfoByGUID(senderGUID)
+			if bnetInfo and bnetInfo.isFriend ~= false then
+				return true
+			end
+		end
+	end
+	if type(author) == "string" and author ~= "" and C_FriendList and C_FriendList.GetFriendInfo then
+		if C_FriendList.GetFriendInfo(author) or C_FriendList.GetFriendInfo(StripRealm(author)) then
+			return true
+		end
+	end
+	return false
+end
+
+--- Checks whether the sender belongs to the player's guild.
+-- @param chatType string Chat event channel type
+-- @param author string|nil Sender name
+-- @param senderGUID string|nil Sender character GUID
+-- @return boolean True if the sender is a guild member
+local function IsSenderGuildMember(chatType, author, senderGUID)
+	if chatType == "GUILD" then
+		return true
+	end
+	if not (IsInGuild and IsInGuild()) then
+		return false
+	end
+	if type(senderGUID) == "string" and senderGUID ~= "" and _G.IsGuildMember and _G.IsGuildMember(senderGUID) then
+		return true
+	end
+	if GetNumGuildMembers and GetGuildRosterInfo then
+		local totalMembers = GetNumGuildMembers()
+		local shortAuthor = type(author) == "string" and StripRealm(author) or nil
+		for i = 1, (totalMembers or 0) do
+			local memberName, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, memberGUID = GetGuildRosterInfo(i)
+			if type(senderGUID) == "string" and senderGUID ~= "" and memberGUID == senderGUID then
+				return true
+			end
+			if type(memberName) == "string" and type(author) == "string" then
+				if memberName == author or (shortAuthor and StripRealm(memberName) == shortAuthor) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+--- Checks whether the sender is in the player's current party or raid.
+-- @param chatType string Chat event channel type
+-- @param author string|nil Sender name
+-- @param senderGUID string|nil Sender character GUID
+-- @return boolean True if the sender is in the player's group
+local function IsSenderGroupMember(chatType, author, senderGUID)
+	if chatType == "PARTY" or chatType == "RAID" or chatType == "INSTANCE_CHAT" then
+		return true
+	end
+	if type(author) == "string" and author ~= "" then
+		local shortAuthor = StripRealm(author)
+		if UnitInParty and (UnitInParty(author) or UnitInParty(shortAuthor)) then
+			return true
+		end
+		if UnitInRaid and (UnitInRaid(author) or UnitInRaid(shortAuthor)) then
+			return true
+		end
+	end
+	if type(senderGUID) == "string" and senderGUID ~= "" and UnitGUID then
+		if IsInRaid and IsInRaid() then
+			local count = GetNumGroupMembers and GetNumGroupMembers() or 0
+			for i = 1, count do
+				local unitGUID = UnitGUID("raid" .. i)
+				if not IsAnySecret(unitGUID) and unitGUID == senderGUID then
+					return true
+				end
+			end
+		elseif IsInGroup and IsInGroup() then
+			for i = 1, 4 do
+				local unitGUID = UnitGUID("party" .. i)
+				if not IsAnySecret(unitGUID) and unitGUID == senderGUID then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+--- Checks whether the sender matches the configured audience filter.
+-- @param chatType string Chat event channel type
+-- @param author string|nil Sender name
+-- @param senderGUID string|nil Sender character GUID
+-- @param bnetIDAccount number|nil Sender Battle.net account ID
+-- @param db table Initialized ProfessionLinkDB table
+-- @return boolean True if the addon should respond to this sender
+local function IsSenderAllowed(chatType, author, senderGUID, bnetIDAccount, db)
+	if db.allowEveryone then
+		return true
+	end
+	local effectiveGUID = (type(senderGUID) == "string" and senderGUID ~= "") and senderGUID or ResolveBNetCharacterGUID(bnetIDAccount)
+	if db.allowFriends and IsSenderFriend(chatType, author, effectiveGUID) then
+		return true
+	end
+	if db.allowGuildMembers and IsSenderGuildMember(chatType, author, effectiveGUID) then
+		return true
+	end
+	if db.allowGroupMembers and IsSenderGroupMember(chatType, author, effectiveGUID) then
+		return true
+	end
+	return false
+end
+
+--- Checks whether auto-replies are enabled for the given incoming chat type.
+-- @param chatType string Chat event channel type
+-- @param db table Initialized ProfessionLinkDB table
+-- @return boolean True if the channel is enabled
+local function IsChannelEnabled(chatType, db)
+	if chatType == "WHISPER" then
+		return db.respondWhisper == true
+	elseif chatType == "BN_WHISPER" then
+		return db.respondBNetWhisper == true
+	elseif chatType == "GUILD" then
+		return db.respondGuild == true
+	elseif chatType == "PARTY" or chatType == "INSTANCE_CHAT" then
+		return db.respondParty == true
+	elseif chatType == "RAID" then
+		return db.respondRaid == true
+	end
+	return false
+end
+
+--- Checks whether replies to guild/group requests should be posted in that channel instead of whispered.
+-- @param chatType string Chat event channel type
+-- @param db table Initialized ProfessionLinkDB table
+-- @return boolean True if the addon should reply publicly in the source channel
+local function ShouldReplyInChannel(chatType, db)
+	if chatType == "GUILD" then
+		return db.replyInGuild == true
+	elseif chatType == "PARTY" or chatType == "INSTANCE_CHAT" then
+		return db.replyInParty == true
+	elseif chatType == "RAID" then
+		return db.replyInRaid == true
+	end
+	return false
+end
+
+--- Truncates a UTF-8 string to at most maxBytes without splitting a multibyte character.
+-- @param str string Input UTF-8 string
+-- @param maxBytes number Maximum byte length
+-- @return string Truncated string
+local function TruncateUTF8(str, maxBytes)
+	if #str <= maxBytes then
+		return str
+	end
+	if maxBytes <= 0 then
+		return ""
+	end
+	local endPos = maxBytes
+	while endPos > 0 do
+		local b = str:byte(endPos + 1)
+		if not b or b < 0x80 or b >= 0xC0 then
+			break
+		end
+		endPos = endPos - 1
+	end
+	return str:sub(1, endPos)
+end
+
 --- Appends the configured custom channel text without ever truncating the hyperlink.
 -- @param link string Profession trade skill hyperlink
 -- @return string Formatted chat payload within MAX_CHAT_LENGTH bytes
@@ -427,11 +742,16 @@ local function BuildChannelPayload(link)
 		return link
 	end
 
-	return link .. " " .. customText:sub(1, maxSuffix)
+	local suffix = TruncateUTF8(customText, maxSuffix)
+	if suffix == "" then
+		return link
+	end
+
+	return link .. " " .. suffix
 end
 
---- Processes incoming whisper, Battle.net whisper, or guild chat profession link requests.
--- @param chatType string "WHISPER", "BN_WHISPER", or "GUILD"
+--- Processes incoming whisper, Battle.net whisper, guild, or group chat profession link requests.
+-- @param chatType string "WHISPER", "BN_WHISPER", "GUILD", "PARTY", "INSTANCE_CHAT", or "RAID"
 -- @param delay number Per-sender throttle duration in seconds
 -- @param replyWhenMissing boolean Whether to reply when the player lacks the profession
 -- @param msg string Chat message payload
@@ -443,6 +763,11 @@ local function HandleChatRequest(chatType, delay, replyWhenMissing, msg, author,
 		return
 	end
 	if type(msg) ~= "string" then
+		return
+	end
+
+	local db = GetDB()
+	if not IsChannelEnabled(chatType, db) then
 		return
 	end
 
@@ -459,13 +784,30 @@ local function HandleChatRequest(chatType, delay, replyWhenMissing, msg, author,
 		throttleKey = author
 	end
 
+	if not IsSenderAllowed(chatType, author, senderGUID, bnetIDAccount, db) then
+		return
+	end
+
 	local trimmed = Trim(msg)
 	if trimmed:sub(1, 1) ~= "!" then
 		return
 	end
 
-	local profEntry = ResolveProfession(trimmed:sub(2))
-	if not profEntry then
+	local triggerText = trimmed:sub(2)
+	local isAllRequest = IsAllProfessionsRequest(triggerText)
+	local profEntry = (not isAllRequest) and ResolveProfession(triggerText) or nil
+	if not isAllRequest and not profEntry then
+		return
+	end
+
+	if isAllRequest then
+		if not db.respondAllProfessions then
+			return
+		end
+		if chatType ~= "WHISPER" and chatType ~= "BN_WHISPER" and not db.respondAllInGroupChat then
+			return
+		end
+	elseif db.disabledProfessions[profEntry.name] then
 		return
 	end
 
@@ -478,8 +820,34 @@ local function HandleChatRequest(chatType, delay, replyWhenMissing, msg, author,
 		if chatType == "BN_WHISPER" then
 			return SendBNetWhisperByID(bnetIDAccount, payload)
 		end
-		local target = (chatType == "WHISPER") and author or nil
-		return SafeSendChatMessage(payload, chatType, target)
+		if chatType == "WHISPER" then
+			return SafeSendChatMessage(payload, "WHISPER", author)
+		end
+		if ShouldReplyInChannel(chatType, db) then
+			return SafeSendChatMessage(payload, chatType)
+		end
+		return SafeSendChatMessage(payload, "WHISPER", author)
+	end
+
+	if isAllRequest then
+		local links = GetPrimaryProfessionTradeLinks(true)
+		if #links > 0 then
+			local messages = BuildLinkMessages(links)
+			local sentAny = false
+			for _, message in ipairs(messages) do
+				if DispatchReply(message) then
+					sentAny = true
+				end
+			end
+			if sentAny then
+				MarkSent(throttleKey, now)
+			end
+		elseif replyWhenMissing then
+			if DispatchReply(WHISPER_MISSING_ALL) then
+				MarkSent(throttleKey, now)
+			end
+		end
+		return
 	end
 
 	local link = GetProfessionTradeLink(profEntry)
@@ -503,20 +871,40 @@ function eventHandlers:ADDON_LOADED(loadedName)
 		return
 	end
 	GetDB()
+	if ns.RegisterSettingsPanel then
+		ns.RegisterSettingsPanel()
+	end
 	self:UnregisterEvent("ADDON_LOADED")
 end
 
 function eventHandlers:CHAT_MSG_WHISPER(msg, author, _, _, _, _, _, _, _, _, _, senderGUID)
-	HandleChatRequest("WHISPER", GetDB().whisperDelay, true, msg, author, senderGUID)
+	local db = GetDB()
+	HandleChatRequest("WHISPER", db.whisperDelay, db.replyWhenMissing, msg, author, senderGUID)
 end
 
 function eventHandlers:CHAT_MSG_BN_WHISPER(msg, author, _, _, _, _, _, _, _, _, _, senderGUID, bnetIDAccount)
-	HandleChatRequest("BN_WHISPER", GetDB().whisperDelay, true, msg, author, senderGUID, bnetIDAccount)
+	local db = GetDB()
+	HandleChatRequest("BN_WHISPER", db.whisperDelay, db.replyWhenMissing, msg, author, senderGUID, bnetIDAccount)
 end
 
 function eventHandlers:CHAT_MSG_GUILD(msg, author, _, _, _, _, _, _, _, _, _, senderGUID)
 	HandleChatRequest("GUILD", GetDB().guildDelay, false, msg, author, senderGUID)
 end
+
+function eventHandlers:CHAT_MSG_PARTY(msg, author, _, _, _, _, _, _, _, _, _, senderGUID)
+	HandleChatRequest("PARTY", GetDB().guildDelay, false, msg, author, senderGUID)
+end
+eventHandlers.CHAT_MSG_PARTY_LEADER = eventHandlers.CHAT_MSG_PARTY
+
+function eventHandlers:CHAT_MSG_INSTANCE_CHAT(msg, author, _, _, _, _, _, _, _, _, _, senderGUID)
+	HandleChatRequest("INSTANCE_CHAT", GetDB().guildDelay, false, msg, author, senderGUID)
+end
+eventHandlers.CHAT_MSG_INSTANCE_CHAT_LEADER = eventHandlers.CHAT_MSG_INSTANCE_CHAT
+
+function eventHandlers:CHAT_MSG_RAID(msg, author, _, _, _, _, _, _, _, _, _, senderGUID)
+	HandleChatRequest("RAID", GetDB().guildDelay, false, msg, author, senderGUID)
+end
+eventHandlers.CHAT_MSG_RAID_LEADER = eventHandlers.CHAT_MSG_RAID
 
 frame:SetScript("OnEvent", function(self, event, ...)
 	local handler = eventHandlers[event]
@@ -529,6 +917,12 @@ frame:RegisterEvent("ADDON_LOADED")
 frame:RegisterEvent("CHAT_MSG_WHISPER")
 frame:RegisterEvent("CHAT_MSG_BN_WHISPER")
 frame:RegisterEvent("CHAT_MSG_GUILD")
+frame:RegisterEvent("CHAT_MSG_PARTY")
+frame:RegisterEvent("CHAT_MSG_PARTY_LEADER")
+frame:RegisterEvent("CHAT_MSG_INSTANCE_CHAT")
+frame:RegisterEvent("CHAT_MSG_INSTANCE_CHAT_LEADER")
+frame:RegisterEvent("CHAT_MSG_RAID")
+frame:RegisterEvent("CHAT_MSG_RAID_LEADER")
 
 --- Prints command usage, active flavor professions, and current channel message.
 local function PrintHelp()
@@ -545,8 +939,10 @@ local function PrintHelp()
 
 	Print("Usage:")
 	print("  /pf <profession>  (or /pl, /proflink) - Link a profession in your active chat")
+	print("  /pf prof          - Link your main professions in your active chat")
 	print("  /pf msg <text>    - Set custom text appended when linking in channels")
 	print("  /pf msg clear     - Clear custom channel text")
+	print("  /pf config        - Open the settings panel")
 	print("  /pf help          - Show this help")
 	print("  Professions: " .. table.concat(profNames, ", "))
 	print("  Current channel text: " .. currentMsg)
@@ -589,6 +985,53 @@ local function TrySendBNetWhisper(target, link)
 	return SendBNetWhisperByID(bnetIDAccount, link)
 end
 
+--- Sends one or more chat messages to the active chat target from the slash command.
+-- @param messages table Array of chat payloads
+-- @param editBox Frame|nil Edit box passed to the slash command handler
+local function SendSlashMessages(messages, editBox)
+	local eb = ResolveEditBox(editBox)
+	local chatType = (eb and eb:GetAttribute("chatType")) or "SAY"
+
+	if chatType == "WHISPER" then
+		local target = eb and eb:GetAttribute("tellTarget")
+		if type(target) == "string" and target ~= "" then
+			for _, message in ipairs(messages) do
+				SafeSendChatMessage(message, "WHISPER", target)
+			end
+		else
+			Print("No whisper target found. Open a whisper first or use another chat channel.")
+		end
+	elseif chatType == "BN_WHISPER" then
+		local target = eb and eb:GetAttribute("tellTarget")
+		for i, message in ipairs(messages) do
+			if not TrySendBNetWhisper(target, message) then
+				if i == 1 then
+					if ChatEdit_InsertLink then
+						ChatEdit_InsertLink(table.concat(messages, " "))
+					else
+						Print("Unable to send Battle.net whisper directly.")
+					end
+				end
+				break
+			end
+		end
+	elseif chatType == "CHANNEL" then
+		local target = eb and eb:GetAttribute("channelTarget")
+		if (type(target) == "number" and target > 0) or (type(target) == "string" and Trim(target) ~= "") then
+			for i, message in ipairs(messages) do
+				local payload = (i == #messages) and BuildChannelPayload(message) or message
+				SafeSendChatMessage(payload, "CHANNEL", target)
+			end
+		else
+			Print("No channel target found. Select a chat channel first.")
+		end
+	else
+		for _, message in ipairs(messages) do
+			SafeSendChatMessage(message, chatType)
+		end
+	end
+end
+
 SLASH_PROFESSIONLINK1 = "/pf"
 SLASH_PROFESSIONLINK2 = "/pl"
 SLASH_PROFESSIONLINK3 = "/proflink"
@@ -599,6 +1042,15 @@ SlashCmdList["PROFESSIONLINK"] = function(rawArgs, editBox)
 
 	if trimmed == "" or lower == "help" then
 		PrintHelp()
+		return
+	end
+
+	if lower == "config" or lower == "options" or lower == "settings" then
+		if ns.OpenSettings then
+			ns.OpenSettings()
+		else
+			Print("Settings panel is not available.")
+		end
 		return
 	end
 
@@ -619,6 +1071,25 @@ SlashCmdList["PROFESSIONLINK"] = function(rawArgs, editBox)
 			GetDB().customText = cleanedArg
 			Print("Custom channel text set to: " .. cleanedArg)
 		end
+		if ns.RefreshSettingsPanel then
+			ns.RefreshSettingsPanel()
+		end
+		return
+	end
+
+	if IsAllProfessionsRequest(trimmed) then
+		if IsChatLockedDown() then
+			Print("Cannot send profession links during chat messaging lockdown.")
+			return
+		end
+
+		local links = GetPrimaryProfessionTradeLinks(false)
+		if #links == 0 then
+			Print("You don't seem to have any linkable main professions.")
+			return
+		end
+
+		SendSlashMessages(BuildLinkMessages(links), editBox)
 		return
 	end
 
@@ -639,33 +1110,13 @@ SlashCmdList["PROFESSIONLINK"] = function(rawArgs, editBox)
 		return
 	end
 
-	local eb = ResolveEditBox(editBox)
-	local chatType = (eb and eb:GetAttribute("chatType")) or "SAY"
-
-	if chatType == "WHISPER" then
-		local target = eb and eb:GetAttribute("tellTarget")
-		if type(target) == "string" and target ~= "" then
-			SafeSendChatMessage(link, "WHISPER", target)
-		else
-			Print("No whisper target found. Open a whisper first or use another chat channel.")
-		end
-	elseif chatType == "BN_WHISPER" then
-		local target = eb and eb:GetAttribute("tellTarget")
-		if not TrySendBNetWhisper(target, link) then
-			if ChatEdit_InsertLink then
-				ChatEdit_InsertLink(link)
-			else
-				Print("Unable to send Battle.net whisper directly.")
-			end
-		end
-	elseif chatType == "CHANNEL" then
-		local target = eb and eb:GetAttribute("channelTarget")
-		if (type(target) == "number" and target > 0) or (type(target) == "string" and Trim(target) ~= "") then
-			SafeSendChatMessage(BuildChannelPayload(link), "CHANNEL", target)
-		else
-			Print("No channel target found. Select a chat channel first.")
-		end
-	else
-		SafeSendChatMessage(link, chatType)
-	end
+	SendSlashMessages({ link }, editBox)
 end
+
+ns.DEFAULTS = DEFAULTS
+ns.PROFESSIONS = PROFESSIONS
+ns.Trim = Trim
+ns.Print = Print
+ns.GetDB = GetDB
+ns.ResetDB = ResetDB
+ns.GetLocalizedProfessionName = GetLocalizedProfessionName

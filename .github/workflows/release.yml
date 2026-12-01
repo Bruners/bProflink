@@ -1,4 +1,4 @@
-name: Build Release Zip
+name: Release Addon
 
 on:
   push:
@@ -7,10 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Git tag to build and attach zip for (e.g. v2.0.0)"
-        required: true
+        description: "Optional existing git tag to package (defaults to current branch ref)"
+        required: false
         type: string
-        default: "v2.0.0"
+        default: ""
+      dry_run:
+        description: "Build zip without uploading to CurseForge or GitHub Releases"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -19,60 +24,40 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+          fetch-depth: 0
 
-      - name: Package addon zip
-        id: package
+      - name: Verify CurseForge configuration
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         shell: bash
         env:
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+          CF_PROJECT_ID: ${{ secrets.CF_PROJECT_ID || vars.CF_PROJECT_ID }}
         run: |
           set -euo pipefail
-          if [[ ! "${TAG_NAME}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "Invalid tag name: ${TAG_NAME}" >&2
+          if [[ -z "${CF_API_KEY}" ]]; then
+            echo "Missing CF_API_KEY repository secret." >&2
+            exit 1
+          fi
+          if [[ ! "${CF_PROJECT_ID}" =~ ^[0-9]+$ ]]; then
+            echo "CF_PROJECT_ID must be set to a numeric CurseForge project ID." >&2
             exit 1
           fi
 
-          STAGE_DIR="dist/ProfessionLink"
-          ZIP_NAME="ProfessionLink-${TAG_NAME}.zip"
-          rm -rf dist "${ZIP_NAME}"
-          mkdir -p "${STAGE_DIR}"
+      - name: Package and publish addon
+        uses: BigWigsMods/packager@v2
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+          GITHUB_OAUTH: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '-d' || format('-p {0}', secrets.CF_PROJECT_ID || vars.CF_PROJECT_ID) }}
 
-          shopt -s nullglob
-          files=( *.toc *.lua *.xml )
-          if (( ${#files[@]} == 0 )); then
-            echo "No addon files (*.toc, *.lua, *.xml) found." >&2
-            exit 1
-          fi
-          cp -f "${files[@]}" "${STAGE_DIR}/"
-
-          if [[ ! -f "${STAGE_DIR}/ProfessionLink.toc" ]]; then
-            echo "Missing ProfessionLink.toc in package." >&2
-            exit 1
-          fi
-
-          (cd dist && zip -r "../${ZIP_NAME}" ProfessionLink)
-          echo "tag=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
-          echo "zip=${ZIP_NAME}" >> "${GITHUB_OUTPUT}"
-
-      - name: Upload workflow artifact
+      - name: Upload built zip artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.package.outputs.zip }}
-          path: ${{ steps.package.outputs.zip }}
-
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ steps.package.outputs.tag }}
-          ZIP_NAME: ${{ steps.package.outputs.zip }}
-        run: |
-          set -euo pipefail
-          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" "${ZIP_NAME}" --clobber
-          else
-            gh release create "${TAG_NAME}" "${ZIP_NAME}" --title "Profession Link ${TAG_NAME}" --generate-notes
-          fi
+          name: ProfessionLink-package
+          path: .release/*.zip
+          if-no-files-found: ignore

@@ -1,7 +1,11 @@
 package-as: ProfessionLink
+enable-nolib-creation: no
 
 ignore:
+  - dist
   - .github
+  - .gitattributes
   - .gitignore
   - .pkgmeta
+  - ProfessionLinkLogo.jpg
   - "*.zip"

@@ -260,10 +260,11 @@ local function ResolveProfession(rawInput)
 	return nil
 end
 
---- Retrieves the player's clickable trade skill hyperlink for a profession.
+--- Builds deduplicated localized and English candidate names for a profession entry.
 -- @param profEntry table Entry from PROFESSIONS
--- @return string|nil Trade skill hyperlink if learned, otherwise nil
-local function GetProfessionTradeLink(profEntry)
+-- @return table candidateNames Ordered list of candidate names
+-- @return table candidateSet Lowercased name lookup set
+local function BuildCandidateNames(profEntry)
 	local candidateNames = {}
 	local candidateSet = {}
 
@@ -279,38 +280,58 @@ local function GetProfessionTradeLink(profEntry)
 
 	AddCandidateName(GetLocalizedProfessionName(profEntry))
 	AddCandidateName(profEntry.name)
+	return candidateNames, candidateSet
+end
 
-	-- Tier 1: Direct C_Spell trade skill link lookup (11.0+ / Forever engine).
-	if GetSpellTradeSkillLink then
-		for _, name in ipairs(candidateNames) do
-			local link = GetSpellTradeSkillLink(name)
+--- Finds a supported PROFESSIONS entry matching a GetProfessionInfo name.
+-- @param profName string|nil Profession name returned by GetProfessionInfo
+-- @return table|nil Matching entry from PROFESSIONS, or nil
+local function FindProfessionEntryByName(profName)
+	if type(profName) ~= "string" or profName == "" then
+		return nil
+	end
+	local targetLower = profName:lower()
+	for _, entry in ipairs(PROFESSIONS) do
+		if entry.name:lower() == targetLower or GetLocalizedProfessionName(entry):lower() == targetLower then
+			return entry
+		end
+	end
+	return nil
+end
+
+--- Resolves a clickable trade skill hyperlink for a verified learned profession slot.
+-- Never passes a numeric spellID to GetSpellTradeSkillLink because clients may return unlearned links for IDs.
+-- @param profName string|nil Profession name from GetProfessionInfo
+-- @param numAbilities number|nil Number of spellbook abilities in the profession slot
+-- @param spellOffset number|nil Spellbook offset for the profession slot
+-- @param candidateNames table Ordered list of candidate profession names
+-- @param candidateSet table Lowercased name lookup set
+-- @return string|nil Clickable trade skill hyperlink, or nil if the client provides none
+local function GetSlotTradeSkillLink(profName, numAbilities, spellOffset, candidateNames, candidateSet)
+	-- Tier 1: Spellbook scan for the learned profession slot.
+	if GetSpellBookItemTradeSkillLink and spellOffset then
+		local spellBank = (Enum and Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Player) or "spell"
+		for offset = 1, (numAbilities or 1) do
+			local link = GetSpellBookItemTradeSkillLink(spellOffset + offset, spellBank)
 			if type(link) == "string" and link ~= "" then
 				return link
 			end
 		end
-		local link = GetSpellTradeSkillLink(profEntry.spellID)
-		if type(link) == "string" and link ~= "" then
-			return link
-		end
 	end
 
-	-- Tier 2: Spellbook scan via GetProfessions() + C_SpellBook.
-	-- Iterate indices 1..6 explicitly instead of ipairs because unlearned slots are nil holes.
-	if GetProfessions and GetProfessionInfo and GetSpellBookItemTradeSkillLink then
-		local slots = { GetProfessions() }
-		local spellBank = (Enum and Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Player) or "spell"
-
-		for i = 1, 6 do
-			local profIndex = slots[i]
-			if profIndex then
-				local profName, _, _, _, numAbilities, spellOffset = GetProfessionInfo(profIndex)
-				if type(profName) == "string" and candidateSet[profName:lower()] and spellOffset then
-					for offset = 1, (numAbilities or 1) do
-						local link = GetSpellBookItemTradeSkillLink(spellOffset + offset, spellBank)
-						if type(link) == "string" and link ~= "" then
-							return link
-						end
-					end
+	-- Tier 2: Name-only C_Spell trade skill link lookup (never numeric spellID).
+	if GetSpellTradeSkillLink then
+		if type(profName) == "string" and profName ~= "" then
+			local link = GetSpellTradeSkillLink(profName)
+			if type(link) == "string" and link ~= "" then
+				return link
+			end
+		end
+		for _, name in ipairs(candidateNames) do
+			if name ~= profName then
+				local link = GetSpellTradeSkillLink(name)
+				if type(link) == "string" and link ~= "" then
+					return link
 				end
 			end
 		end
@@ -354,12 +375,57 @@ local function GetProfessionTradeLink(profEntry)
 	return nil
 end
 
+--- Retrieves the player's clickable trade skill hyperlink for a profession.
+-- @param profEntry table Entry from PROFESSIONS
+-- @return string|nil Trade skill hyperlink if learned, otherwise nil
+local function GetProfessionTradeLink(profEntry)
+	local candidateNames, candidateSet = BuildCandidateNames(profEntry)
+
+	-- Verify the player actually knows the profession via GetProfessions() before resolving links.
+	-- Iterate indices 1..6 explicitly instead of ipairs because unlearned slots are nil holes.
+	if GetProfessions and GetProfessionInfo then
+		local slots = { GetProfessions() }
+		for i = 1, 6 do
+			local profIndex = slots[i]
+			if profIndex then
+				local profName, _, _, _, numAbilities, spellOffset = GetProfessionInfo(profIndex)
+				if type(profName) == "string" and candidateSet[profName:lower()] then
+					return GetSlotTradeSkillLink(profName, numAbilities, spellOffset, candidateNames, candidateSet)
+				end
+			end
+		end
+		return nil
+	end
+
+	return GetSlotTradeSkillLink(nil, nil, nil, candidateNames, candidateSet)
+end
+
 --- Collects clickable trade skill hyperlinks for up to two learned main professions (excludes secondary).
 -- @param respectDisabled boolean|nil When true, skips professions disabled in settings
 -- @return table Ordered array of up to two primary profession trade skill hyperlinks
 local function GetPrimaryProfessionTradeLinks(respectDisabled)
 	local disabled = respectDisabled and GetDB().disabledProfessions or nil
 	local links = {}
+
+	if GetProfessions and GetProfessionInfo then
+		local slots = { GetProfessions() }
+		for i = 1, 2 do
+			local profIndex = slots[i]
+			if profIndex then
+				local profName, _, _, _, numAbilities, spellOffset = GetProfessionInfo(profIndex)
+				local entry = FindProfessionEntryByName(profName)
+				if entry and not entry.secondary and not (disabled and disabled[entry.name]) then
+					local candidateNames, candidateSet = BuildCandidateNames(entry)
+					local link = GetSlotTradeSkillLink(profName, numAbilities, spellOffset, candidateNames, candidateSet)
+					if link then
+						table.insert(links, link)
+					end
+				end
+			end
+		end
+		return links
+	end
+
 	for _, entry in ipairs(PROFESSIONS) do
 		if not entry.secondary and not (disabled and disabled[entry.name]) then
 			local link = GetProfessionTradeLink(entry)
